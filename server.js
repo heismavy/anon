@@ -74,16 +74,44 @@ button:disabled{opacity:.4}
 input{flex:1;min-width:0;padding:10px;border-radius:8px;border:1px solid #444;background:#1b1b1b;color:#eee;font:inherit}
 #gate{position:fixed;inset:0;z-index:1;background:#111;display:flex;flex-direction:column;justify-content:safe center;align-items:center;padding:24px;text-align:center;overflow-y:auto}
 [hidden]{display:none!important}
+
+#gate{justify-content:safe center;gap:0;background:radial-gradient(circle at 50% 18%,#3b2f7d 0,#17132b 38%,#0b0a12 75%)}
+#gate>*{flex-shrink:0}
+.ghosts{animation:float 4s ease-in-out infinite;filter:drop-shadow(0 0 28px #8b7cf6aa)}
+@keyframes float{50%{transform:translateY(-10px)}}
+@media (prefers-reduced-motion:reduce){.ghosts{animation:none}}
+#gate h1{margin:6px 0 0;font-size:52px;letter-spacing:-1px;background:linear-gradient(90deg,#fff,#a99cff);-webkit-background-clip:text;background-clip:text;color:transparent}
+#gate .tag{margin:2px 0 20px;color:#c9c2f5;font-size:17px}
+#gate svg path[stroke]{stroke:#2d255c;stroke-width:2.5}
+.card{width:100%;max-width:320px;padding:18px;border-radius:22px;background:#ffffff0d;border:1px solid #ffffff1f;display:flex;flex-direction:column;gap:10px}
+#gate .card input{max-width:none;margin:0;padding:14px;border-radius:14px;border:1px solid #ffffff1f;background:#0006}
+#gate .card input:focus{outline:2px solid #8b7cf6}
+#enter{padding:14px;border-radius:14px;font-weight:700;background:linear-gradient(90deg,#6c5ce7,#a855f7);box-shadow:0 8px 24px #6c5ce766}
+#gate .hint{margin:4px 0 0;font-size:13px;line-height:1.6;color:#b7b3cc}
+.hint b{color:#fff}
+#gate #err{margin:0;font-size:14px}
+#err:empty{display:none}
+details{margin-top:16px;max-width:320px;font-size:13px;color:#9d99b5}
+summary{cursor:pointer;text-decoration:underline;padding:6px}
 </style></head><body>
-<form id="gate">${LOGO}<h1>Anon</h1>
-<p>Chat with a random stranger. Adults (18+) only.</p>
-<p>Never share personal details. No sexual content involving minors, threats or harassment.</p>
-<input id="name" required minlength="2" maxlength="20" autocomplete="off" placeholder="Pick a username">
-<input id="code" type="password" required minlength="6" maxlength="40" autocomplete="off" placeholder="Your code (6+ characters)">
-<p><small>New here? Choose a username and code. Coming back? Enter the same ones.<br><b>Don't forget your code. We can't recover it for you.</b><br><b>No sign-in for ${IDLE_DAYS} days deletes your account.</b><br>Don't reuse a password. We save only your username and a scrambled copy of your code.</small></p>
+<form id="gate">
+<div class="ghosts">${LOGO}</div>
+<h1>Anon</h1>
+<p class="tag">Talk to a stranger. Stay a ghost.</p>
+<div class="card">
+<input id="name" required minlength="2" maxlength="20" autocomplete="off" aria-label="Username" placeholder="Username">
+<input id="code" type="password" required minlength="6" maxlength="40" autocomplete="off" aria-label="Secret code" placeholder="Secret code (6+ characters)">
 <p id="err" role="alert"></p>
-<p><small>Don't use your real name. Strangers see your username and country.</small></p>
-<button id="enter">I am 18+ and agree</button></form>
+<button id="enter">I'm 18+, let me in</button>
+<p class="hint">New or coming back, start here.<br><b>Don't lose your code. We can't recover it.</b><br>Away ${IDLE_DAYS} days? Your account is deleted.</p>
+</div>
+<details><summary>By entering, you agree to the rules</summary>
+<p>Adults only. No sexual content involving minors, threats or harassment.</p>
+<p>You are responsible for what you send. Nobody reviews messages before they are delivered and don't endorse what users say. Chat at your own risk, and use Report &amp; block on anyone who breaks the rules.</p>
+<p>Don't share your real name or personal details. Strangers see your username and country.</p>
+<p>We save your username, a scrambled copy of your code and when you last signed in. Don't reuse a password.</p>
+</details>
+</form>
 <header>${LOGO}<b>Anon</b><span id="online"></span></header>
 <div id="log" aria-live="polite"></div>
 <div id="bar"><button id="next">Next</button><button id="stop">Stop</button><button id="report">Report &amp; block</button></div>
