@@ -41,6 +41,7 @@ async function account(name, code, ip) {
       [key, name, salt, (await hash(code, salt)).toString('hex')]);
     if (made.rowCount) {
       signups.set(ip, [...recent, now]);
+      bump('signups');
       return { key, name, created: true };
     }
     row = (await read()).rows[0];
@@ -110,6 +111,7 @@ summary{cursor:pointer;text-decoration:underline;padding:6px}
 <p>You are responsible for what you send. Nobody reviews messages before they are delivered and don't endorse what users say. Chat at your own risk, and use Report &amp; block on anyone who breaks the rules.</p>
 <p>Don't share your real name or personal details. Strangers see your username and country.</p>
 <p>We save your username, a scrambled copy of your code and when you last signed in. Don't reuse a password.</p>
+<p>We count visits and chats using a random ID saved in your browser. We don't save your messages in the database.</p>
 </details>
 </form>
 <header>${LOGO}<b>Anon</b><span id="online"></span></header>
@@ -127,7 +129,20 @@ function add(text, cls) {
 function state(chatting) {
   $('msg').disabled = $('send').disabled = $('report').disabled = !chatting;
 }
-function post(type, text, extra) { if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type, text, code: extra })); }
+function post(type, text, extra) { if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type, text, code: extra, v: vid })); }
+// A random ID for counting visitors. It holds nothing about the person.
+let vid = '';
+try { vid = localStorage.getItem('anonv') || ''; } catch {}
+if (!vid) {
+  vid = Math.random().toString(36).slice(2, 12) + Math.random().toString(36).slice(2, 12);
+  try { localStorage.setItem('anonv', vid); } catch {}
+}
+function hit(stayed) { fetch('/hit', { method: 'POST', body: JSON.stringify({ v: vid, stayed }), keepalive: true }).catch(() => {}); }
+hit(false);
+let seconds = 0;
+const clock = setInterval(() => {
+  if (!document.hidden && ++seconds >= 300) { hit(true); clearInterval(clock); }
+}, 1000);
 function keep() { try { sessionStorage.setItem('anon', JSON.stringify([me, code])); } catch {} }
 function intro(m) {
   return 'You are chatting with ' + m.name + ', a stranger from ' + (m.country ? 'somewhere in ' + m.country : 'an unknown place') + '.';
@@ -190,7 +205,29 @@ $('f').onsubmit = e => {
 </script></body></html>`;
 
 const server = http.createServer((req, res) => {
-  if (req.url !== '/') { res.writeHead(404); return res.end('Not found'); }
+  const path = req.url.split('?')[0];
+  if (path === '/stats') {
+    return stats(req, res).catch(e => {
+      console.error('Stats failed:', e.message);
+      res.writeHead(500); res.end('Could not load stats. Try again.');
+    });
+  }
+  if (path === '/hit' && req.method === 'POST') {
+    let body = '';
+    req.on('data', d => { body += d; if (body.length > 200) req.destroy(); });
+    req.on('end', () => {
+      try {
+        const m = JSON.parse(body), v = validId(m.v);
+        if (v) {
+          if (!m.stayed) bump('views');
+          mark(v, m.stayed ? 'stayed' : '');
+        }
+      } catch {}
+      res.writeHead(204); res.end();
+    });
+    return;
+  }
+  if (path !== '/') { res.writeHead(404); return res.end('Not found'); }
   res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
   res.end(PAGE);
 });
@@ -228,6 +265,9 @@ function find(me) {
   me.queued = other.queued = false;
   me.partner = other; other.partner = me;
   me.log = other.log = [];
+  bump('chats');
+  mark(me.vid, 'matched');
+  mark(other.vid, 'matched');
   send(me.ws, { type: 'matched', name: other.name, country: other.country });
   send(other.ws, { type: 'matched', name: me.name, country: me.country });
 }
@@ -253,7 +293,7 @@ async function login(ws, rawName, code) {
 
   let me = sessions.get(who.key);
   if (!me) {
-    me = { key: who.key, name: who.name, ip: ws.ip, country: ws.country, ws, blocked: new Set(), partner: null, log: null, queued: false };
+    me = { vid: ws.vid, key: who.key, name: who.name, ip: ws.ip, country: ws.country, ws, blocked: new Set(), partner: null, log: null, queued: false };
     sessions.set(me.key, me);
     ws.session = me;
     return send(ws, { type: 'named', name: me.name, created: !!who.created });
@@ -267,6 +307,7 @@ async function login(ws, rawName, code) {
     send(old, { type: 'badname', text: 'Your account was opened somewhere else.' });
     old.close();
   }
+  me.vid = ws.vid;
   me.ws = ws; ws.session = me; me.ip = ws.ip; me.country = ws.country;
   const other = me.partner;
   send(ws, {
@@ -282,10 +323,101 @@ async function login(ws, rawName, code) {
 async function cleanup() {
   const online = [...sessions.values()].filter(x => x.ws).map(x => x.key);
   await db.query('UPDATE accounts SET last_seen = now() WHERE key = ANY($1)', [online]);
+  await db.query('DELETE FROM visits WHERE day < current_date - 90');
   await db.query('DELETE FROM accounts WHERE last_seen < now() - make_interval(days => $1)', [IDLE_DAYS]);
 }
 const sweep = () => cleanup().catch(e => console.error('Cleanup failed:', e.message));
 setInterval(sweep, 6 * 60 * 60 * 1000);
+
+// ---- Stats. Counted in memory, written to the database now and then.
+const today = () => new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Lagos' }).format(new Date());
+const validId = v => typeof v === 'string' && /^[a-z0-9]{8,32}$/.test(v) ? v : '';
+let seen = new Map();   // day|visitor -> what they did
+let totals = new Map(); // day -> counters
+
+function mark(vid, what) {
+  if (!vid) return;
+  const day = today(), key = day + '|' + vid;
+  let row = seen.get(key);
+  if (!row) {
+    if (seen.size >= 20000) return;
+    seen.set(key, row = { day, vid, stayed: false, matched: false, texted: false });
+  }
+  if (what) row[what] = true;
+}
+
+function total(day) {
+  if (!totals.has(day)) totals.set(day, { views: 0, signups: 0, chats: 0, messages: 0, peak: 0 });
+  return totals.get(day);
+}
+const bump = what => { total(today())[what]++; };
+
+async function save() {
+  const rows = [...seen.values()], days = [...totals];
+  seen = new Map(); totals = new Map();
+  if (rows.length) await db.query(`INSERT INTO visits (day, vid, stayed, matched, texted)
+    SELECT * FROM unnest($1::date[], $2::text[], $3::boolean[], $4::boolean[], $5::boolean[])
+    ON CONFLICT (day, vid) DO UPDATE SET stayed = visits.stayed OR excluded.stayed,
+      matched = visits.matched OR excluded.matched, texted = visits.texted OR excluded.texted`,
+    ['day', 'vid', 'stayed', 'matched', 'texted'].map(f => rows.map(r => r[f])));
+  for (const [day, t] of days) {
+    await db.query(`INSERT INTO daily (day, views, signups, chats, messages, peak) VALUES ($1, $2, $3, $4, $5, $6)
+      ON CONFLICT (day) DO UPDATE SET views = daily.views + excluded.views, signups = daily.signups + excluded.signups,
+        chats = daily.chats + excluded.chats, messages = daily.messages + excluded.messages,
+        peak = GREATEST(daily.peak, excluded.peak)`, [day, t.views, t.signups, t.chats, t.messages, t.peak]);
+  }
+}
+let saving = Promise.resolve();
+const flush = () => saving = saving.then(save).catch(e => console.error('Stats not saved:', e.message));
+setInterval(flush, 15 * 60 * 1000);
+process.on('SIGTERM', () => flush().finally(() => process.exit(0)));
+
+async function statsPage() {
+  await flush();
+  const { rows } = await db.query(`
+    WITH v AS (SELECT day, count(*) AS visitors, count(*) FILTER (WHERE stayed) AS stayed,
+      count(*) FILTER (WHERE matched) AS matched, count(*) FILTER (WHERE texted) AS texted FROM visits GROUP BY day)
+    SELECT to_char(day, 'YYYY-MM-DD') AS day, coalesce(visitors, 0) AS visitors, coalesce(stayed, 0) AS stayed,
+      coalesce(matched, 0) AS matched, coalesce(texted, 0) AS texted, coalesce(views, 0) AS views,
+      coalesce(signups, 0) AS signups, coalesce(chats, 0) AS chats, coalesce(messages, 0) AS messages, coalesce(peak, 0) AS peak
+    FROM v FULL JOIN daily USING (day) ORDER BY day DESC LIMIT 30`);
+  const accounts = (await db.query('SELECT count(*) AS n FROM accounts')).rows[0].n;
+  const now = [...sessions.values()].filter(x => x.ws);
+  const t = rows.find(r => r.day === today()) || {};
+  const names = { visitors: 'Visitors', stayed: 'Stayed 5+ minutes', matched: 'Got matched', texted: 'Sent a message',
+    signups: 'New sign-ups', chats: 'Chats started', messages: 'Messages sent', peak: 'Most online at once', views: 'Page opens' };
+  const card = (label, value) => '<div><b>' + Number(value || 0) + '</b>' + label + '</div>';
+  return '<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Anon stats</title>'
+    + '<style>body{margin:0;padding:16px;background:#0b0a12;color:#eee;font:15px system-ui,sans-serif}h2{margin:20px 0 10px;font-size:17px}'
+    + '.grid{display:grid;grid-template-columns:repeat(2,1fr);gap:8px}.grid div{background:#1b1830;border-radius:12px;padding:12px;color:#b7b3cc}'
+    + 'b{display:block;font-size:28px;color:#fff}section{overflow-x:auto}table{border-collapse:collapse;white-space:nowrap}td,th{padding:8px 10px;border-bottom:1px solid #2a2540;text-align:right}</style>'
+    + '<h2>Right now</h2><div class="grid">' + card('Online (signed in)', now.length) + card('In a chat', now.filter(x => x.partner).length)
+    + card('Accounts', accounts) + '</div><h2>Today</h2><div class="grid">' + Object.keys(names).map(k => card(names[k], t[k])).join('') + '</div>'
+    + '<h2>Last 30 days</h2><section><table><tr><th>Day</th>' + Object.values(names).map(n => '<th>' + n + '</th>').join('') + '</tr>'
+    + rows.map(r => '<tr><td>' + r.day + '</td>' + Object.keys(names).map(k => '<td>' + Number(r[k]) + '</td>').join('') + '</tr>').join('')
+    + '</table></section><p>Times are Lagos time. A visitor is one browser per day. Refresh to update.</p>';
+}
+
+const wrong = new Map(); // ip -> times of wrong stats passwords
+async function stats(req, res) {
+  const key = process.env.STATS_KEY;
+  if (!key) { res.writeHead(404); return res.end('Not found'); }
+  const ip = String(req.headers[IP_HEADER] || req.socket.remoteAddress);
+  const now = Date.now();
+  const recent = (wrong.get(ip) || []).filter(t => now - t < 10 * 60 * 1000);
+  if (recent.length >= 5) { res.writeHead(429); return res.end('Too many wrong tries. Wait 10 minutes.'); }
+  const sent = Buffer.from((req.headers.authorization || '').split(' ')[1] || '', 'base64').toString();
+  const given = sent.slice(sent.indexOf(':') + 1);
+  const digest = v => crypto.createHash('sha256').update(v).digest();
+  if (!sent || !crypto.timingSafeEqual(digest(given), digest(key))) {
+    if (sent) wrong.set(ip, [...recent, now]);
+    res.writeHead(401, { 'WWW-Authenticate': 'Basic realm="Anon stats"' });
+    return res.end('Password needed');
+  }
+  const html = await statsPage();
+  res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+  res.end(html);
+}
 
 // Country only: the IP address is never shown to other users.
 function countryOf(ip, headers) {
@@ -305,6 +437,8 @@ wss.on('connection', (ws, req) => {
   ws.session = null;
   ws.times = [];
   ws.alive = true;
+  const day = total(today());
+  day.peak = Math.max(day.peak, wss.clients.size);
   ws.on('error', () => {});
   ws.on('pong', () => { ws.alive = true; });
   if (banned(ws.ip)) {
@@ -326,6 +460,7 @@ wss.on('connection', (ws, req) => {
     if (!me) {
       if (m.type !== 'login' || ws.busy) return;
       ws.busy = true;
+      ws.vid = validId(m.v);
       return login(ws, m.text, m.code)
         .catch(e => {
           console.error('Login failed:', e.message);
@@ -343,6 +478,8 @@ wss.on('connection', (ws, req) => {
       if (!text) return;
       me.log.push({ from: me.key, text });
       if (me.log.length > KEEP) me.log.shift();
+      bump('messages');
+      mark(me.vid, 'texted');
       send(ws, { type: 'own', text });
       send(me.partner.ws, { type: 'msg', text });
     } else if (m.type === 'report' && me.partner) {
@@ -385,6 +522,8 @@ setInterval(() => wss.clients.forEach(ws => {
 
 db.query('CREATE TABLE IF NOT EXISTS accounts (key text PRIMARY KEY, name text NOT NULL, salt text NOT NULL, hash text NOT NULL, created timestamptz DEFAULT now())')
   .then(() => db.query('ALTER TABLE accounts ADD COLUMN IF NOT EXISTS last_seen timestamptz NOT NULL DEFAULT now()'))
+  .then(() => db.query('CREATE TABLE IF NOT EXISTS visits (day date, vid text, stayed boolean, matched boolean, texted boolean, PRIMARY KEY (day, vid))'))
+  .then(() => db.query('CREATE TABLE IF NOT EXISTS daily (day date PRIMARY KEY, views int, signups int, chats int, messages int, peak int)'))
   .then(sweep)
   .then(() => server.listen(PORT, () => console.log('Anon running on port ' + PORT)))
   .catch(e => { console.error('Could not connect to the database:', e.message); process.exit(1); });
