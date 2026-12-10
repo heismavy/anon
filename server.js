@@ -1,6 +1,8 @@
 const http = require('http');
 const { WebSocketServer } = require('ws');
+const crypto = require('crypto');
 const geoip = require('geoip-lite');
+const { Pool } = require('pg');
 const regions = new Intl.DisplayNames(['en'], { type: 'region' });
 
 const PORT = process.env.PORT || 3000;
@@ -9,6 +11,44 @@ const IP_HEADER = process.env.IP_HEADER || 'cf-connecting-ip';
 const BAD_WORDS = ['nude', 'nudes', 'sext']; // add your own
 const BAN_AFTER = 3;               // reports from different people
 const BAN_MS = 24 * 60 * 60 * 1000;
+const GRACE_MS = Number(process.env.GRACE_MS) || 3 * 60 * 1000; // time to rejoin
+const IDLE_DAYS = 3;               // accounts unused this long are deleted
+const KEEP = 50;                   // recent messages kept (in memory) per chat
+
+if (!process.env.DATABASE_URL) {
+  console.error('DATABASE_URL is not set. Add your database connection string in Render > Environment.');
+  process.exit(1);
+}
+const db = new Pool({ connectionString: process.env.DATABASE_URL, max: 5, connectionTimeoutMillis: 10000 });
+db.on('error', e => console.error('Database error:', e.message));
+
+const hash = (code, salt) => new Promise((ok, no) =>
+  crypto.scrypt(code, salt, 32, (e, key) => e ? no(e) : ok(key)));
+const signups = new Map(); // ip -> times of new accounts
+
+// Checks the code for a username, creating the account if the name is new.
+async function account(name, code, ip) {
+  const key = name.toLowerCase();
+  const read = () => db.query('SELECT name, salt, hash FROM accounts WHERE key = $1', [key]);
+  await db.query('DELETE FROM accounts WHERE key = $1 AND last_seen < now() - make_interval(days => $2)', [key, IDLE_DAYS]);
+  let row = (await read()).rows[0];
+  if (!row) {
+    const now = Date.now();
+    const recent = (signups.get(ip) || []).filter(t => now - t < 60 * 60 * 1000);
+    if (recent.length >= 20) return { error: 'Too many new accounts. Try again later.' };
+    const salt = crypto.randomBytes(16).toString('hex');
+    const made = await db.query('INSERT INTO accounts (key, name, salt, hash) VALUES ($1, $2, $3, $4) ON CONFLICT (key) DO NOTHING',
+      [key, name, salt, (await hash(code, salt)).toString('hex')]);
+    if (made.rowCount) {
+      signups.set(ip, [...recent, now]);
+      return { key, name, created: true };
+    }
+    row = (await read()).rows[0];
+  }
+  const good = crypto.timingSafeEqual(await hash(code, row.salt), Buffer.from(row.hash, 'hex'));
+  if (good) await db.query('UPDATE accounts SET last_seen = now() WHERE key = $1', [key]);
+  return good ? { key, name: row.name } : { error: 'Wrong code, or that username is taken. Try again or pick another name.', wrong: true };
+}
 
 const LOGO = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 80"><path fill="#8b7cf6" d="M44 26a22 22 0 0 1 44 0v34q-5.5 -8 -11 0q-5.5 8 -11 0q-5.5 -8 -11 0q-5.5 8 -11 0z"/><g fill="#111"><ellipse cx="62" cy="28" rx="4" ry="5.5"/><ellipse cx="78" cy="28" rx="4" ry="5.5"/></g><path fill="#fff" stroke="#111" stroke-width="4" d="M8 34a22 22 0 0 1 44 0v34q-5.5 -8 -11 0q-5.5 8 -11 0q-5.5 -8 -11 0q-5.5 8 -11 0z"/><g fill="#111"><ellipse cx="20" cy="36" rx="4" ry="5.5"/><ellipse cx="36" cy="36" rx="4" ry="5.5"/></g></svg>';
 
@@ -21,21 +61,27 @@ body{margin:0;height:100dvh;display:flex;flex-direction:column;background:#111;c
 header,#f,#bar{display:flex;gap:8px;padding:10px;align-items:center}
 header b{flex:1;font-size:20px}
 header svg{width:36px;height:30px}
-#gate svg{width:150px;height:125px}
+#gate svg{width:150px;height:125px;flex-shrink:0}
+#gate p{margin:8px 0}
+#gate h1{margin:8px 0}
 #gate input{flex:none;width:100%;max-width:280px;text-align:center;margin-bottom:10px}
 button{padding:10px 14px;border:0;border-radius:8px;background:#6c5ce7;color:#fff;font:inherit}
 button:disabled{opacity:.4}
 #log{flex:1;overflow-y:auto;padding:10px}
 #log p{margin:6px 0;overflow-wrap:anywhere}
+#err{color:#ff8a8a;margin:0 0 8px}
 .me{color:#a99cff}.sys{color:#999;font-style:italic}
 input{flex:1;min-width:0;padding:10px;border-radius:8px;border:1px solid #444;background:#1b1b1b;color:#eee;font:inherit}
-#gate{position:fixed;inset:0;z-index:1;background:#111;display:flex;flex-direction:column;justify-content:center;align-items:center;padding:24px;text-align:center;overflow-y:auto}
+#gate{position:fixed;inset:0;z-index:1;background:#111;display:flex;flex-direction:column;justify-content:safe center;align-items:center;padding:24px;text-align:center;overflow-y:auto}
 [hidden]{display:none!important}
 </style></head><body>
 <form id="gate">${LOGO}<h1>Anon</h1>
 <p>Chat with a random stranger. Adults (18+) only.</p>
 <p>Never share personal details. No sexual content involving minors, threats or harassment.</p>
 <input id="name" required minlength="2" maxlength="20" autocomplete="off" placeholder="Pick a username">
+<input id="code" type="password" required minlength="6" maxlength="40" autocomplete="off" placeholder="Your code (6+ characters)">
+<p><small>New here? Choose a username and code. Coming back? Enter the same ones.<br><b>Don't forget your code. We can't recover it for you.</b><br><b>No sign-in for ${IDLE_DAYS} days deletes your account.</b><br>Don't reuse a password. We save only your username and a scrambled copy of your code.</small></p>
+<p id="err" role="alert"></p>
 <p><small>Don't use your real name. Strangers see your username and country.</small></p>
 <button id="enter">I am 18+ and agree</button></form>
 <header>${LOGO}<b>Anon</b><span id="online"></span></header>
@@ -44,7 +90,7 @@ input{flex:1;min-width:0;padding:10px;border-radius:8px;border:1px solid #444;ba
 <form id="f"><input id="msg" maxlength="500" autocomplete="off" placeholder="Message"><button id="send">Send</button></form>
 <script>
 const $ = id => document.getElementById(id);
-let ws, me = '', peer = 'Stranger';
+let ws, me = '', code = '', peer = 'Stranger', joined = false, tries = 0;
 function add(text, cls) {
   const p = document.createElement('p');
   p.textContent = text; p.className = cls;
@@ -53,33 +99,65 @@ function add(text, cls) {
 function state(chatting) {
   $('msg').disabled = $('send').disabled = $('report').disabled = !chatting;
 }
-function post(type, text) { if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type, text })); }
+function post(type, text, extra) { if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type, text, code: extra })); }
+function keep() { try { sessionStorage.setItem('anon', JSON.stringify([me, code])); } catch {} }
+function intro(m) {
+  return 'You are chatting with ' + m.name + ', a stranger from ' + (m.country ? 'somewhere in ' + m.country : 'an unknown place') + '.';
+}
+function gate(text) {
+  $('gate').hidden = false; $('err').textContent = text;
+  if (ws) { ws.onclose = null; ws.close(); ws = null; }
+}
 function connect() {
-  ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host);
-  ws.onopen = () => post('name', me);
-  ws.onmessage = e => {
+  const sock = ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host);
+  sock.onopen = () => { tries = 0; post('login', me, code); };
+  sock.onmessage = e => {
     const m = JSON.parse(e.data);
     if (m.type === 'online') $('online').textContent = m.count + ' online';
+    if (m.type === 'named') {
+      me = m.name; keep();
+      if (joined) { state(false); add('Reconnected. Your old chat has ended. Tap Next.', 'sys'); }
+      else { joined = true; if (m.created) alert('Account created. Don\\'t forget your code. We cannot recover it. Sign in at least every ${IDLE_DAYS} days to keep your account.'); post('next'); }
+    }
+    if (m.type === 'badname') gate(m.text);
+    if (m.type === 'resumed') {
+      me = m.name_self; joined = true; keep(); $('log').textContent = '';
+      if (m.chatting) {
+        peer = m.name; state(true); add('Reconnected. ' + intro(m), 'sys');
+        m.log.forEach(l => add((l.mine ? me : peer) + ': ' + l.text, l.mine ? 'me' : ''));
+        if (m.away) add(peer + ' lost connection. Waiting for them...', 'sys');
+      } else { state(false); add('Reconnected. Tap Next to find someone.', 'sys'); }
+    }
     if (m.type === 'waiting') { $('log').textContent = ''; state(false); add('Looking for a stranger...', 'sys'); }
-    if (m.type === 'named') post('next');
-    if (m.type === 'badname') { $('gate').hidden = false; ws.onclose = null; ws.close(); alert(m.text); }
-    if (m.type === 'matched') { peer = m.name; state(true); add('You are chatting with ' + peer + ', a stranger from ' + (m.country ? 'somewhere in ' + m.country : 'an unknown place') + '. Say hi!', 'sys'); }
+    if (m.type === 'matched') { peer = m.name; state(true); add(intro(m) + ' Say hi!', 'sys'); }
     if (m.type === 'msg') add(peer + ': ' + m.text, '');
     if (m.type === 'own') add(me + ': ' + m.text, 'me');
     if (m.type === 'sys') add(m.text, 'sys');
     if (m.type === 'ended') { state(false); add(m.text, 'sys'); }
   };
-  ws.onclose = () => { state(false); add('Disconnected. Tap Next to reconnect.', 'sys'); };
+  sock.onclose = () => {
+    if (ws !== sock) return;
+    state(false);
+    if (!tries) add('Connection lost. Reconnecting...', 'sys');
+    if (tries++ < 60) setTimeout(() => { if (ws === sock) connect(); }, 3000);
+    else add('Could not reconnect. Tap Next to try again.', 'sys');
+  };
 }
 state(false);
-$('gate').onsubmit = e => { e.preventDefault(); me = $('name').value.trim(); if (me.length < 2) return; $('gate').hidden = true; connect(); };
-$('next').onclick = () => ws.readyState === 1 ? post('next') : connect();
+try { const [n, c] = JSON.parse(sessionStorage.getItem('anon')); $('name').value = n; $('code').value = c; } catch {}
+$('gate').onsubmit = e => {
+  e.preventDefault();
+  me = $('name').value.trim(); code = $('code').value; joined = false; tries = 0;
+  if (me.length < 2 || code.length < 6) return;
+  $('err').textContent = ''; $('gate').hidden = true; connect();
+};
+$('next').onclick = () => { if (ws && ws.readyState === 1) post('next'); else { tries = 0; connect(); } };
 $('stop').onclick = () => post('stop');
 $('report').onclick = () => post('report');
 $('f').onsubmit = e => {
   e.preventDefault();
   const t = $('msg').value.trim();
-  if (t) { post('msg', t); $('msg').value = ''; }
+  if (t && ws && ws.readyState === 1) { post('msg', t); $('msg').value = ''; }
 };
 </script></body></html>`;
 
@@ -94,28 +172,92 @@ let waiting = [];
 const reports = new Map(); // ip -> Set of reporter ips
 const bans = new Map();    // ip -> expiry time
 
-const send = (ws, data) => ws.readyState === 1 && ws.send(JSON.stringify(data));
+const sessions = new Map(); // username (lower case) -> live session
+const fails = new Map();    // ip -> times of wrong codes
+
+const send = (ws, data) => ws && ws.readyState === 1 && ws.send(JSON.stringify(data));
 const broadcastCount = () => wss.clients.forEach(c => send(c, { type: 'online', count: wss.clients.size }));
 const banned = ip => (bans.get(ip) || 0) > Date.now();
 
-function leave(ws, note) {
-  waiting = waiting.filter(w => w !== ws);
-  const other = ws.partner;
+// Ends this person's current chat (or place in the queue).
+function leave(me) {
+  waiting = waiting.filter(w => w !== me);
+  me.queued = false;
+  const other = me.partner;
   if (!other) return;
-  ws.partner = other.partner = null;
-  send(other, { type: 'ended', text: note });
+  me.partner = other.partner = null;
+  me.log = other.log = null;
+  send(other.ws, { type: 'ended', text: me.name + ' left the chat. Tap Next.' });
 }
 
-function find(ws) {
-  leave(ws, 'Stranger left. Tap Next.');
-  send(ws, { type: 'waiting' });
-  const i = waiting.findIndex(w => !w.blocked.has(ws.ip) && !ws.blocked.has(w.ip));
-  if (i === -1) return waiting.push(ws);
+function find(me) {
+  leave(me);
+  send(me.ws, { type: 'waiting' });
+  me.queued = true;
+  const i = waiting.findIndex(w => !w.blocked.has(me.ip) && !me.blocked.has(w.ip));
+  if (i === -1) return waiting.push(me);
   const other = waiting.splice(i, 1)[0];
-  ws.partner = other; other.partner = ws;
-  send(ws, { type: 'matched', name: other.name, country: other.country });
-  send(other, { type: 'matched', name: ws.name, country: ws.country });
+  me.queued = other.queued = false;
+  me.partner = other; other.partner = me;
+  me.log = other.log = [];
+  send(me.ws, { type: 'matched', name: other.name, country: other.country });
+  send(other.ws, { type: 'matched', name: me.name, country: me.country });
 }
+
+function drop(me) {
+  clearTimeout(me.timer);
+  leave(me);
+  sessions.delete(me.key);
+}
+
+async function login(ws, rawName, code) {
+  const refuse = text => send(ws, { type: 'badname', text });
+  const name = typeof rawName === 'string' ? rawName.trim() : '';
+  if (name.length < 2 || name.length > 20 || clean(name) !== name) return refuse('Pick a different username (2 to 20 characters).');
+  if (typeof code !== 'string' || code.length < 6 || code.length > 40) return refuse('Your code must be 6 to 40 characters.');
+  const now = Date.now();
+  const recent = (fails.get(ws.ip) || []).filter(t => now - t < 10 * 60 * 1000);
+  if (recent.length >= 5) return refuse('Too many wrong tries. Wait 10 minutes.');
+  const who = await account(name, code, ws.ip);
+  if (who.wrong) fails.set(ws.ip, [...recent, now]);
+  if (who.error) return refuse(who.error);
+  if (ws.readyState !== 1) return;
+
+  let me = sessions.get(who.key);
+  if (!me) {
+    me = { key: who.key, name: who.name, ip: ws.ip, country: ws.country, ws, blocked: new Set(), partner: null, log: null, queued: false };
+    sessions.set(me.key, me);
+    ws.session = me;
+    return send(ws, { type: 'named', name: me.name, created: !!who.created });
+  }
+
+  // Already signed in (refresh, network drop or second device): move here.
+  clearTimeout(me.timer);
+  const old = me.ws;
+  if (old) {
+    old.session = null;
+    send(old, { type: 'badname', text: 'Your account was opened somewhere else.' });
+    old.close();
+  }
+  me.ws = ws; ws.session = me; me.ip = ws.ip; me.country = ws.country;
+  const other = me.partner;
+  send(ws, {
+    type: 'resumed', name_self: me.name, chatting: !!other,
+    name: other?.name, country: other?.country, away: !!other && !other.ws,
+    log: other ? me.log.map(l => ({ mine: l.from === me.key, text: l.text })) : []
+  });
+  if (other) send(other.ws, { type: 'sys', text: me.name + ' is back.' });
+  else if (me.queued) find(me);
+}
+
+// Deletes unused accounts. People still connected count as active.
+async function cleanup() {
+  const online = [...sessions.values()].filter(x => x.ws).map(x => x.key);
+  await db.query('UPDATE accounts SET last_seen = now() WHERE key = ANY($1)', [online]);
+  await db.query('DELETE FROM accounts WHERE last_seen < now() - make_interval(days => $1)', [IDLE_DAYS]);
+}
+const sweep = () => cleanup().catch(e => console.error('Cleanup failed:', e.message));
+setInterval(sweep, 6 * 60 * 60 * 1000);
 
 // Country only: the IP address is never shown to other users.
 function countryOf(ip, headers) {
@@ -131,10 +273,8 @@ function clean(text) {
 
 wss.on('connection', (ws, req) => {
   ws.ip = String(req.headers[IP_HEADER] || req.socket.remoteAddress);
-  ws.blocked = new Set();
-  ws.name = '';
   ws.country = countryOf(ws.ip, req.headers);
-  ws.partner = null;
+  ws.session = null;
   ws.times = [];
   ws.alive = true;
   ws.on('error', () => {});
@@ -153,41 +293,59 @@ wss.on('connection', (ws, req) => {
     let m;
     try { m = JSON.parse(raw); } catch { return; }
     if (!m || banned(ws.ip)) return;
+    const me = ws.session;
 
-    if (m.type === 'name' && !ws.name) {
-      const name = typeof m.text === 'string' ? m.text.trim() : '';
-      if (name.length < 2 || name.length > 20 || clean(name) !== name) return send(ws, { type: 'badname', text: 'Pick a different username (2 to 20 characters).' });
-      ws.name = name;
-      send(ws, { type: 'named' });
+    if (!me) {
+      if (m.type !== 'login' || ws.busy) return;
+      ws.busy = true;
+      return login(ws, m.text, m.code)
+        .catch(e => {
+          console.error('Login failed:', e.message);
+          send(ws, { type: 'badname', text: 'Could not sign you in. Please try again.' });
+        })
+        .finally(() => { ws.busy = false; });
     }
-    else if (!ws.name) return;
-    else if (m.type === 'next') find(ws);
+
+    if (m.type === 'next') find(me);
     else if (m.type === 'stop') {
-      leave(ws, 'Stranger left. Tap Next.');
+      leave(me);
       send(ws, { type: 'ended', text: 'Chat stopped.' });
-    } else if (m.type === 'msg' && ws.partner && typeof m.text === 'string') {
+    } else if (m.type === 'msg' && me.partner && typeof m.text === 'string') {
       const text = clean(m.text.trim().slice(0, 500));
       if (!text) return;
+      me.log.push({ from: me.key, text });
+      if (me.log.length > KEEP) me.log.shift();
       send(ws, { type: 'own', text });
-      send(ws.partner, { type: 'msg', text });
-    } else if (m.type === 'report' && ws.partner) {
-      const bad = ws.partner;
-      ws.blocked.add(bad.ip);
+      send(me.partner.ws, { type: 'msg', text });
+    } else if (m.type === 'report' && me.partner) {
+      const bad = me.partner;
+      me.blocked.add(bad.ip);
       const who = reports.get(bad.ip) || new Set();
-      who.add(ws.ip);
+      who.add(me.ip);
       reports.set(bad.ip, who);
       console.log('REPORT', new Date().toISOString(), 'count=' + who.size);
-      leave(ws, 'Chat ended.');
+      leave(me);
       send(ws, { type: 'ended', text: 'Reported and blocked. Tap Next.' });
       if (who.size >= BAN_AFTER) {
         bans.set(bad.ip, now + BAN_MS);
         reports.delete(bad.ip);
-        bad.close();
+        const sock = bad.ws;
+        drop(bad);
+        if (sock) { sock.session = null; send(sock, { type: 'sys', text: 'You are temporarily banned.' }); sock.close(); }
       }
     }
   });
 
-  ws.on('close', () => { leave(ws, 'Stranger disconnected. Tap Next.'); broadcastCount(); });
+  // A lost connection keeps the chat open for a while so they can rejoin.
+  ws.on('close', () => {
+    broadcastCount();
+    const me = ws.session;
+    if (!me || me.ws !== ws) return;
+    me.ws = null;
+    waiting = waiting.filter(w => w !== me);
+    send(me.partner?.ws, { type: 'sys', text: me.name + ' lost connection. Waiting for them to come back, or tap Next.' });
+    me.timer = setTimeout(() => drop(me), GRACE_MS);
+  });
 });
 
 // drop dead connections
@@ -197,4 +355,8 @@ setInterval(() => wss.clients.forEach(ws => {
   ws.ping();
 }), 30000);
 
-server.listen(PORT, () => console.log('Anon running on port ' + PORT));
+db.query('CREATE TABLE IF NOT EXISTS accounts (key text PRIMARY KEY, name text NOT NULL, salt text NOT NULL, hash text NOT NULL, created timestamptz DEFAULT now())')
+  .then(() => db.query('ALTER TABLE accounts ADD COLUMN IF NOT EXISTS last_seen timestamptz NOT NULL DEFAULT now()'))
+  .then(sweep)
+  .then(() => server.listen(PORT, () => console.log('Anon running on port ' + PORT)))
+  .catch(e => { console.error('Could not connect to the database:', e.message); process.exit(1); });
